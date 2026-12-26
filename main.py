@@ -1,4 +1,5 @@
 
+import json
 import os
 from pathlib import Path
 
@@ -20,23 +21,25 @@ load_dotenv(
     override=True
 )
 
-api_key = os.getenv("GROQ_API_KEY")
-
-if not api_key:
-    raise ValueError(
-        "GROQ_API_KEY not found. Check your .env file."
-    )
-
-client = Groq(
-    api_key=api_key,
-    timeout=120.0,
-    max_retries=2
-)
-
 MODEL = "openai/gpt-oss-120b"
 MAX_DOCUMENT_CHARS = 60000
+MAX_TOOL_ROUNDS = 5
 
-print("Using Groq model:", MODEL)
+
+def create_client():
+
+    api_key = os.getenv("GROQ_API_KEY")
+
+    if not api_key:
+        raise ValueError(
+            "GROQ_API_KEY not found. Check your .env file."
+        )
+
+    return Groq(
+        api_key=api_key,
+        timeout=120.0,
+        max_retries=2
+    )
 
 
 # ==========================================
@@ -112,7 +115,7 @@ def calculate_largest_expense(df):
 # 3. ANALYZE CSV TRANSACTIONS
 # ==========================================
 
-def analyze_transactions(df):
+def clean_transactions(df):
 
     required_columns = {
         "type",
@@ -163,6 +166,30 @@ def analyze_transactions(df):
         .fillna("Uncategorized")
         .replace("", "Uncategorized")
     )
+
+    return df
+
+
+def load_transactions(file_path):
+    """Return cleaned transactions, or None if the file
+    is not a CSV with 'type' and 'amount' columns."""
+
+    path = Path(file_path).expanduser()
+
+    if path.suffix.lower() != ".csv":
+        return None
+
+    df = pd.read_csv(path)
+
+    if not {"type", "amount"}.issubset(df.columns):
+        return None
+
+    return clean_transactions(df)
+
+
+def analyze_transactions(df):
+
+    df = clean_transactions(df)
 
     total_income = calculate_total_income(df)
     total_expenses = calculate_total_expenses(df)
@@ -351,7 +378,81 @@ def read_document(file_path):
 
 
 # ==========================================
-# 5. FINANCIAL AI AGENT
+# 5. TOOLS THE AI CAN CALL
+# ==========================================
+
+def get_category_spending(df, category):
+
+    expenses = df[df["type"] == "expense"]
+
+    names = (
+        expenses["category"]
+        .astype(str)
+        .str.strip()
+        .str.lower()
+    )
+
+    matching = expenses[
+        names == category.strip().lower()
+    ]
+
+    if matching.empty:
+        return {
+            "error": f"No expenses found for '{category}'.",
+            "available_categories": sorted(
+                expenses["category"].astype(str).unique()
+            )
+        }
+
+    return {
+        "category": category,
+        "total_spending": float(matching["amount"].sum())
+    }
+
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_category_spending",
+            "description": (
+                "Calculate total expenses for "
+                "a specific spending category."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": (
+                            "Expense category, "
+                            "such as Food or Housing"
+                        )
+                    }
+                },
+                "required": ["category"]
+            }
+        }
+    }
+]
+
+
+def run_tool(df, name, arguments):
+
+    if name != "get_category_spending":
+        return {"error": "Unknown tool"}
+
+    try:
+        category = json.loads(arguments)["category"]
+
+    except (ValueError, KeyError, TypeError):
+        return {"error": "Invalid tool arguments"}
+
+    return get_category_spending(df, str(category))
+
+
+# ==========================================
+# 6. FINANCIAL AI AGENT
 # ==========================================
 
 SYSTEM_PROMPT = """
@@ -401,7 +502,12 @@ IMPORTANT RULES:
 """
 
 
-def ask_agent(document_text, user_request):
+def ask_agent(client, document_text, user_request, df=None):
+    """Ask the AI about a document.
+
+    When cleaned transactions are passed in df, the AI can
+    call the Python tools instead of adding numbers itself.
+    """
 
     user_prompt = f"""
 USER REQUEST:
@@ -415,36 +521,81 @@ FINANCIAL DOCUMENT:
 Answer using the supplied financial information.
 """
 
+    messages = [
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT
+        },
+        {
+            "role": "user",
+            "content": user_prompt
+        }
+    ]
+
+    options = {}
+
+    if df is not None:
+        options = {
+            "tools": TOOLS,
+            "tool_choice": "auto"
+        }
+
     try:
 
-        response = client.chat.completions.create(
+        for _ in range(MAX_TOOL_ROUNDS):
 
-            model=MODEL,
-
-            messages=[
-                {
-                    "role": "system",
-                    "content": SYSTEM_PROMPT
-                },
-                {
-                    "role": "user",
-                    "content": user_prompt
-                }
-            ],
-
-            temperature=0.2,
-
-            max_completion_tokens=4096
-        )
-
-        answer = response.choices[0].message.content
-
-        if not answer:
-            raise ValueError(
-                "The AI returned an empty response."
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                temperature=0.2,
+                max_completion_tokens=4096,
+                **options
             )
 
-        return answer
+            message = response.choices[0].message
+
+            if not message.tool_calls:
+
+                if not message.content:
+                    raise ValueError(
+                        "The AI returned an empty response."
+                    )
+
+                return message.content
+
+            messages.append({
+                "role": "assistant",
+                "content": message.content,
+                "tool_calls": [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": call.function.name,
+                            "arguments": call.function.arguments
+                        }
+                    }
+                    for call in message.tool_calls
+                ]
+            })
+
+            for call in message.tool_calls:
+
+                result = run_tool(
+                    df,
+                    call.function.name,
+                    call.function.arguments
+                )
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": json.dumps(result)
+                })
+
+        raise ValueError(
+            "The AI made too many tool calls."
+        )
 
     except Exception as error:
 
@@ -454,10 +605,10 @@ Answer using the supplied financial information.
 
 
 # ==========================================
-# 6. GENERATE FINANCIAL SUMMARY
+# 7. GENERATE FINANCIAL SUMMARY
 # ==========================================
 
-def generate_summary(document_text):
+def generate_summary(client, document_text, df=None):
 
     request = """
 Analyze this financial document.
@@ -491,13 +642,15 @@ Do not assume a currency.
 """
 
     return ask_agent(
+        client,
         document_text,
-        request
+        request,
+        df
     )
 
 
 # ==========================================
-# 7. SAVE FINANCIAL REPORT
+# 8. SAVE FINANCIAL REPORT
 # ==========================================
 
 def save_summary(summary, original_path):
@@ -520,10 +673,10 @@ def save_summary(summary, original_path):
 
 
 # ==========================================
-# 8. INTERACTIVE QUESTIONS
+# 9. INTERACTIVE QUESTIONS
 # ==========================================
 
-def interactive_questions(document_text):
+def interactive_questions(client, document_text, df=None):
 
     print("\n" + "=" * 50)
     print("       FINANCIAL AGENT - QUESTIONS")
@@ -559,8 +712,10 @@ def interactive_questions(document_text):
         try:
 
             answer = ask_agent(
+                client,
                 document_text,
-                question
+                question,
+                df
             )
 
             print("\n" + "=" * 50)
@@ -577,7 +732,7 @@ def interactive_questions(document_text):
 
 
 # ==========================================
-# 9. MAIN PROGRAM
+# 10. MAIN PROGRAM
 # ==========================================
 
 def main():
@@ -602,11 +757,15 @@ def main():
 
     try:
 
+        client = create_client()
+
         print("\nReading financial document...")
 
         document_text = read_document(
             file_path
         )
+
+        df = load_transactions(file_path)
 
         print(
             "\nAnalyzing financial document "
@@ -614,7 +773,9 @@ def main():
         )
 
         summary = generate_summary(
-            document_text
+            client,
+            document_text,
+            df
         )
 
         print("\n" + "=" * 50)
@@ -629,7 +790,9 @@ def main():
         )
 
         interactive_questions(
-            document_text
+            client,
+            document_text,
+            df
         )
 
     except KeyboardInterrupt:
@@ -642,7 +805,7 @@ def main():
 
 
 # ==========================================
-# 10. START PROGRAM
+# 11. START PROGRAM
 # ==========================================
 
 if __name__ == "__main__":
