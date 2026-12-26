@@ -15,8 +15,8 @@ For transaction CSVs, Python does the arithmetic and the model explains the resu
 ## Setup
 
 ```bash
-git clone https://github.com/OmarOz1/ai-text-summarization.git
-cd ai-text-summarization
+git clone https://github.com/OmarOz1/financial-ai-agent.git
+cd financial-ai-agent
 python -m venv .venv
 source .venv/bin/activate    # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
