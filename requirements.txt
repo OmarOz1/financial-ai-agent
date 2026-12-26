@@ -1,6 +1,5 @@
 groq
 pandas
+pymupdf
+python-docx
 python-dotenv
-streamlit
-matplotlib
-pytest
